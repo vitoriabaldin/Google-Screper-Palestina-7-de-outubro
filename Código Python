@@ -1,0 +1,709 @@
+
+
+Dependências:
+  pip install pandas numpy scikit-learn nltk bertopic sentence-transformers \
+              matplotlib seaborn networkx dateparser openpyxl unidecode
+"""
+
+# =============================================================
+# 0. CONFIGURAÇÃO
+# =============================================================
+import os
+import re
+import warnings
+from collections import Counter
+from itertools import combinations
+from pathlib import Path
+from urllib.parse import urlparse
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+import seaborn as sns
+import networkx as nx
+
+import nltk
+from nltk.corpus import stopwords
+from unidecode import unidecode
+
+from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
+from sklearn.decomposition import LatentDirichletAllocation
+
+import dateparser
+
+warnings.filterwarnings("ignore")
+sns.set_style("whitegrid")
+plt.rcParams["figure.dpi"] = 120
+
+# ----- AJUSTE ESTES CAMINHOS SE NECESSÁRIO -----
+INPUT_CSV  = r"C:\Users\viihb\Downloads\6a0e69c00b783.csv"
+OUTPUT_DIR = r"C:\Users\viihb\Downloads\analise_palestina"
+# -----------------------------------------------
+
+Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
+OUTPUT_XLSX = os.path.join(OUTPUT_DIR, "resultados_completos.xlsx")
+DATA_CORTE = pd.Timestamp("2023-10-01")
+HOJE       = pd.Timestamp.today().normalize()
+
+DOMINIOS_SEM_DATA_NO_PATH = {
+    "instagram.com", "www.instagram.com",
+    "youtube.com",   "www.youtube.com", "youtu.be",
+    "facebook.com",  "www.facebook.com",
+    "twitter.com",   "x.com", "www.twitter.com",
+    "tiktok.com",    "www.tiktok.com",
+    "translate.google.com",
+}
+
+# stopwords NLTK + extras gerais
+try:
+    PT_STOP = set(stopwords.words("portuguese"))
+except LookupError:
+    nltk.download("stopwords")
+    PT_STOP = set(stopwords.words("portuguese"))
+
+EXTRA_STOP = {
+    "sobre", "ainda", "após", "apos", "ser", "ter", "vai", "ja", "já",
+    "diz", "disse", "afirma", "afirmou", "segundo", "ano", "anos", "dia", "dias",
+    "https", "http", "www", "com", "br", "html", "amp", "pdf",
+    "pode", "podem", "fazer", "feito", "feita", "feitos", "feitas",
+    "vez", "vezes", "hoje", "ontem", "amanha", "amanhã",
+    "ele", "ela", "eles", "elas", "isso", "essa", "esse", "esta", "este",
+    "qual", "quais", "onde", "quando", "porque", "porquê",
+    "mais", "menos", "muito", "muita", "muitos", "muitas",
+    "tambem", "também", "outro", "outra", "outros", "outras",
+    "the", "of", "and", "to", "in", "for", "on", "is", "by", "with",
+}
+STOP = PT_STOP | EXTRA_STOP
+
+# NOVO — termos da própria busca: tiramos só da modelagem de tópicos,
+# não da tabela de frequências (onde fazem sentido descritivo).
+QUERY_STOP = {
+    "palestina", "palestino", "palestinos", "palestina",
+    "outubro", "israel", "israelense", "israelenses",
+    "hamas", "gaza",
+}
+STOP_TOPICOS = STOP | QUERY_STOP
+
+# =============================================================
+# 1. CARREGAR CSV
+# =============================================================
+def carregar_csv(path: str) -> pd.DataFrame:
+    tentativas = [
+        dict(sep=",",  encoding="utf-8"),
+        dict(sep=";",  encoding="utf-8"),
+        dict(sep=",",  encoding="latin-1"),
+        dict(sep=";",  encoding="latin-1"),
+        dict(sep="\t", encoding="utf-8"),
+    ]
+    last = None
+    for opt in tentativas:
+        try:
+            df = pd.read_csv(path, **opt, on_bad_lines="skip")
+            if df.shape[1] > 1:
+                print(f"[ok] CSV lido: {df.shape[0]} linhas, {df.shape[1]} colunas, "
+                      f"sep={opt['sep']!r}, enc={opt['encoding']}")
+                return df
+        except Exception as e:
+            last = e
+    raise RuntimeError(f"Falha ao ler CSV: {last}")
+
+df_raw = carregar_csv(INPUT_CSV)
+print("Colunas detectadas:", list(df_raw.columns))
+
+def achar_col(df, candidatos):
+    cols_low = {c.lower(): c for c in df.columns}
+    for cand in candidatos:
+        for low, orig in cols_low.items():
+            if cand in low:
+                return orig
+    return None
+
+COL_TITLE   = achar_col(df_raw, ["title", "titulo", "título"])
+COL_SNIPPET = achar_col(df_raw, ["snippet", "descricao", "descrição", "summary", "text"])
+COL_URL     = achar_col(df_raw, ["url", "link", "href"])
+COL_POS     = achar_col(df_raw, ["position", "rank", "pos"])
+COL_DATE    = achar_col(df_raw, ["date", "data", "published", "datetime"])
+print(f"  título→{COL_TITLE}  snippet→{COL_SNIPPET}  url→{COL_URL}  "
+      f"pos→{COL_POS}  data→{COL_DATE}")
+
+def juntar_texto(row):
+    partes = []
+    if COL_TITLE   and pd.notna(row.get(COL_TITLE)):   partes.append(str(row[COL_TITLE]))
+    if COL_SNIPPET and pd.notna(row.get(COL_SNIPPET)): partes.append(str(row[COL_SNIPPET]))
+    return " ".join(partes)
+
+df_raw["texto_bruto"] = df_raw.apply(juntar_texto, axis=1)
+
+# =============================================================
+# 2. LIMPEZA  (mantém todas as palavras — só remove stopwords gerais)
+# =============================================================
+URL_RE   = re.compile(r"https?://\S+|www\.\S+")
+HTML_RE  = re.compile(r"<[^>]+>")
+SPACES_RE = re.compile(r"\s+")
+
+def limpar_texto(t: str) -> str:
+    if not isinstance(t, str): return ""
+    t = URL_RE.sub(" ", t)
+    t = HTML_RE.sub(" ", t)
+    t = t.lower()
+    t = unidecode(t)
+    t = re.sub(r"[^a-z\s]", " ", t)
+    t = SPACES_RE.sub(" ", t).strip()
+    tokens = [w for w in t.split() if w not in STOP and len(w) > 2]
+    return " ".join(tokens)
+
+df_raw["texto"] = df_raw["texto_bruto"].apply(limpar_texto)
+
+# NOVO — texto para modelagem de tópicos: também remove QUERY_STOP
+def limpar_texto_topicos(t: str) -> str:
+    if not isinstance(t, str): return ""
+    return " ".join(w for w in t.split() if w not in QUERY_STOP)
+
+df_raw["texto_topicos"] = df_raw["texto"].apply(limpar_texto_topicos)
+
+antes = len(df_raw)
+if COL_URL:
+    df_raw = df_raw.drop_duplicates(subset=[COL_URL])
+df_raw = df_raw.drop_duplicates(subset=["texto"])
+df_raw = df_raw[df_raw["texto"].str.split().str.len() >= 3].reset_index(drop=True)
+# também garante mínimo de tokens no texto_topicos
+df_raw = df_raw[df_raw["texto_topicos"].str.split().str.len() >= 2].reset_index(drop=True)
+print(f"[ok] Limpeza: {antes} → {len(df_raw)} linhas após dedup e limpeza.")
+
+# =============================================================
+# 3. INFERÊNCIA DE DATAS
+# =============================================================
+DATE_URL_RE = re.compile(r"/(\d{4})[/_-](\d{1,2})[/_-](\d{1,2})(?:/|$|[/?#])")
+SLUG_TEMA_RE = re.compile(r"7[-_]?de[-_]?outubro|7[-_]?outubro|sete[-_]?de[-_]?outubro",
+                          flags=re.IGNORECASE)
+DATE_PT_RE  = re.compile(
+    r"\b(\d{1,2})\s+de\s+"
+    r"(janeiro|fevereiro|marco|março|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)"
+    r"\s+de\s+(\d{4})\b", flags=re.IGNORECASE)
+
+log_descartes = Counter()
+
+def dominio(url):
+    try:    return urlparse(url).netloc.lower()
+    except: return ""
+
+def data_da_url(url):
+    if not isinstance(url, str): return pd.NaT
+    if dominio(url) in DOMINIOS_SEM_DATA_NO_PATH:
+        log_descartes["url_dominio_sem_data"] += 1; return pd.NaT
+    url_para_busca = SLUG_TEMA_RE.sub(" ", url)
+    m = DATE_URL_RE.search(url_para_busca)
+    if not m: return pd.NaT
+    y, mo, d = map(int, m.groups())
+    if not (2000 <= y <= 2030 and 1 <= mo <= 12 and 1 <= d <= 31):
+        log_descartes["url_data_implausivel"] += 1; return pd.NaT
+    try:
+        dt = pd.Timestamp(year=y, month=mo, day=d)
+    except Exception:
+        log_descartes["url_data_invalida"] += 1; return pd.NaT
+    if dt > HOJE:
+        log_descartes["url_data_futuro"] += 1; return pd.NaT
+    if dt < pd.Timestamp("2000-01-01"):
+        log_descartes["url_data_muito_antiga"] += 1; return pd.NaT
+    return dt
+
+
+def data_do_snippet(texto_bruto):
+    if not isinstance(texto_bruto, str): return pd.NaT
+    m = DATE_PT_RE.search(texto_bruto)
+    if not m: return pd.NaT
+    dia, mes, ano = m.group(1), m.group(2).lower(), m.group(3)
+    try:
+        dt = pd.Timestamp(year=int(ano),
+                          month={"janeiro":1,"fevereiro":2,"marco":3,"março":3,
+                                 "abril":4,"maio":5,"junho":6,"julho":7,"agosto":8,
+                                 "setembro":9,"outubro":10,"novembro":11,"dezembro":12}[mes],
+                          day=int(dia))
+    except Exception:
+        log_descartes["snippet_data_invalida"] += 1; return pd.NaT
+    if dt > HOJE:
+        log_descartes["snippet_data_futuro"] += 1; return pd.NaT
+    if dt < pd.Timestamp("2000-01-01"):
+        return pd.NaT
+    return dt
+
+
+df_raw["data_url"]       = df_raw[COL_URL].apply(data_da_url) if COL_URL else pd.NaT
+df_raw["data_snippet"]   = df_raw["texto_bruto"].apply(data_do_snippet)
+df_raw["data_explicita"] = pd.to_datetime(df_raw[COL_DATE], errors="coerce") if COL_DATE else pd.NaT
+
+df_raw["data_real"] = (df_raw["data_explicita"]
+                       .fillna(df_raw["data_url"])
+                       .fillna(df_raw["data_snippet"]))
+
+def fonte_data(row):
+    if pd.notna(row["data_explicita"]): return "explicita"
+    if pd.notna(row["data_url"]):       return "url"
+    if pd.notna(row["data_snippet"]):   return "snippet"
+    return "sem_data"
+df_raw["fonte_data"] = df_raw.apply(fonte_data, axis=1)
+
+print("\n========== AUDITORIA DAS DATAS ==========")
+print(f"Total documentos:              {len(df_raw)}")
+print(f"Com data EXPLÍCITA (CSV):      {df_raw['data_explicita'].notna().sum()}")
+print(f"Com data via URL:              {df_raw['data_url'].notna().sum()}")
+print(f"Com data via SNIPPET:          {df_raw['data_snippet'].notna().sum()}")
+print(f"Com data_real (consolidada):   {df_raw['data_real'].notna().sum()}")
+print(f"\nDescartes durante extração:")
+for motivo, n in log_descartes.most_common():
+    print(f"  {motivo}: {n}")
+
+if df_raw["data_real"].notna().sum() > 0:
+    dr = df_raw.dropna(subset=["data_real"])
+    print(f"\nDistribuição por ano (datas reais):")
+    print(dr["data_real"].dt.year.value_counts().sort_index().to_string())
+    contagem_dias = dr["data_real"].dt.date.value_counts()
+    if len(contagem_dias) > 0:
+        top_dia, top_n = contagem_dias.index[0], contagem_dias.iloc[0]
+        if top_n / len(dr) > 0.20:
+            print(f"  ⚠ ALERTA: {top_n} docs ({top_n/len(dr):.0%}) concentrados em {top_dia}.")
+print("==========================================\n")
+
+if COL_POS:
+    df_raw["pseudo_ordem"] = pd.to_numeric(df_raw[COL_POS], errors="coerce")
+else:
+    df_raw["pseudo_ordem"] = np.arange(len(df_raw))
+
+mask_sem = df_raw["data_real"].isna()
+if df_raw["data_real"].notna().sum() >= 2 and mask_sem.any():
+    dmin, dmax = df_raw["data_real"].min(), df_raw["data_real"].max()
+    span = (dmax - dmin).days or 1
+    rank = df_raw["pseudo_ordem"].rank(pct=True)
+    data_falsa = dmin + pd.to_timedelta((rank * span).round().astype(int), unit="D")
+    df_raw["data_estendida"] = df_raw["data_real"].copy()
+    df_raw.loc[mask_sem, "data_estendida"] = data_falsa[mask_sem]
+    df_raw["data_origem"] = np.where(df_raw["data_real"].notna(), "real", "inferida")
+else:
+    df_raw["data_estendida"] = df_raw["data_real"]
+    df_raw["data_origem"] = np.where(df_raw["data_real"].notna(), "real", "sem_data")
+
+# =============================================================
+# 4. FREQUÊNCIAS  (sobre 'texto', SEM remover QUERY_STOP)
+# =============================================================
+def contar_palavras(textos, top=100):
+    c = Counter()
+    for t in textos: c.update(t.split())
+    return pd.DataFrame(c.most_common(top), columns=["palavra", "freq"])
+
+freq_palavras = contar_palavras(df_raw["texto"], top=100)
+
+def contar_ngramas(textos, ngram=(2, 3), top=80, min_df=2):
+    cv = CountVectorizer(ngram_range=ngram, min_df=min_df, stop_words=list(STOP))
+    X = cv.fit_transform(textos)
+    soma = np.asarray(X.sum(axis=0)).ravel()
+    vocab = np.array(cv.get_feature_names_out())
+    idx = soma.argsort()[::-1][:top]
+    return pd.DataFrame({"termo": vocab[idx], "freq": soma[idx]})
+
+freq_termos = contar_ngramas(df_raw["texto"].tolist(), (2, 3), top=80)
+
+def barra(df, col_x, col_y, titulo, fname, n=30):
+    sub = df.head(n).iloc[::-1]
+    plt.figure(figsize=(9, max(4, n*0.25)))
+    plt.barh(sub[col_x], sub[col_y])
+    plt.title(titulo); plt.xlabel("frequência"); plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, fname)); plt.close()
+
+barra(freq_palavras, "palavra", "freq", "Top 30 palavras", "01_freq_palavras.png")
+barra(freq_termos,   "termo",   "freq", "Top 30 termos (bi/trigramas)", "02_freq_termos.png")
+
+# =============================================================
+# 5. SALIÊNCIA DISCURSIVA (sobre 'texto' completo)
+# =============================================================
+tfidf = TfidfVectorizer(stop_words=list(STOP), min_df=2)
+X_tfidf = tfidf.fit_transform(df_raw["texto"])
+vocab_tfidf = np.array(tfidf.get_feature_names_out())
+tfidf_medio = np.asarray(X_tfidf.mean(axis=0)).ravel()
+
+cv_freq = CountVectorizer(stop_words=list(STOP), min_df=2)
+X_cv = cv_freq.fit_transform(df_raw["texto"])
+vocab_cv = cv_freq.get_feature_names_out()
+freq_abs_map = dict(zip(vocab_cv, np.asarray(X_cv.sum(axis=0)).ravel()))
+total_tokens = sum(freq_abs_map.values())
+
+idx_top = tfidf_medio.argsort()[::-1][:12]
+saliencia_df = pd.DataFrame({
+    "token": vocab_tfidf[idx_top],
+    "freq_absoluta": [int(freq_abs_map.get(w, 0)) for w in vocab_tfidf[idx_top]],
+    "tfidf_medio":   np.round(tfidf_medio[idx_top], 5),
+})
+saliencia_df["freq_relativa"] = (saliencia_df["freq_absoluta"] / total_tokens).round(5)
+saliencia_df = saliencia_df[["token", "freq_absoluta", "freq_relativa", "tfidf_medio"]]
+print("\n[ok] Top 12 tokens por saliência discursiva (TF-IDF médio):")
+print(saliencia_df.to_string(index=False))
+
+fig, ax1 = plt.subplots(figsize=(10, 5))
+x = np.arange(len(saliencia_df))
+ax1.bar(x - 0.2, saliencia_df["freq_absoluta"], width=0.4,
+        label="freq absoluta", color="#4C78A8")
+ax1.set_xticks(x); ax1.set_xticklabels(saliencia_df["token"], rotation=40, ha="right")
+ax1.set_ylabel("frequência absoluta", color="#4C78A8")
+ax2 = ax1.twinx()
+ax2.bar(x + 0.2, saliencia_df["tfidf_medio"], width=0.4,
+        label="TF-IDF médio", color="#E45756")
+ax2.set_ylabel("TF-IDF médio", color="#E45756")
+plt.title("Saliência discursiva — top 12 tokens")
+fig.tight_layout()
+plt.savefig(os.path.join(OUTPUT_DIR, "10_saliencia_top12.png")); plt.close()
+
+# =============================================================
+# 6. COOCORRÊNCIA
+# =============================================================
+TOP_N_REDE = 40
+top_palavras = set(freq_palavras["palavra"].head(TOP_N_REDE))
+cooc = Counter()
+for t in df_raw["texto"]:
+    tokens = [w for w in set(t.split()) if w in top_palavras]
+    for a, b in combinations(sorted(tokens), 2):
+        cooc[(a, b)] += 1
+cooc_df = (pd.DataFrame([(a, b, c) for (a, b), c in cooc.items()],
+                        columns=["termo_a", "termo_b", "peso"])
+           .sort_values("peso", ascending=False))
+
+G = nx.Graph()
+for _, r in cooc_df.head(150).iterrows():
+    G.add_edge(r["termo_a"], r["termo_b"], weight=int(r["peso"]))
+if len(G.nodes()) > 0:
+    plt.figure(figsize=(12, 10))
+    pos = nx.spring_layout(G, k=0.6, seed=42)
+    pesos = [G[u][v]["weight"] for u, v in G.edges()]
+    nx.draw_networkx_nodes(G, pos, node_size=[300 + 50*G.degree(n) for n in G.nodes()],
+                           node_color="#7aa6ff", alpha=0.85)
+    nx.draw_networkx_edges(G, pos, width=[w/max(pesos)*4 for w in pesos], alpha=0.4)
+    nx.draw_networkx_labels(G, pos, font_size=9)
+    plt.axis("off"); plt.title("Rede de coocorrência (top termos)")
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, "03_rede_cooc.png")); plt.close()
+
+# =============================================================
+# 7. COERÊNCIA — NPMI e u_mass
+# =============================================================
+def coerencia_npmi(topicos_palavras, textos_tokenizados, top_n=10):
+    docs = [set(d) for d in textos_tokenizados]
+    N = len(docs)
+    if N == 0: return float("nan")
+    df_count = Counter()
+    for d in docs: df_count.update(d)
+    coerencias = []
+    for palavras in topicos_palavras:
+        palavras = palavras[:top_n]
+        npmis = []
+        for w1, w2 in combinations(palavras, 2):
+            n1 = df_count[w1]; n2 = df_count[w2]
+            if n1 == 0 or n2 == 0: continue
+            n12 = sum(1 for d in docs if w1 in d and w2 in d)
+            if n12 == 0:
+                npmis.append(-1.0); continue
+            p1, p2, p12 = n1/N, n2/N, n12/N
+            pmi = np.log(p12 / (p1*p2))
+            npmi = pmi / (-np.log(p12))
+            npmis.append(npmi)
+        if npmis: coerencias.append(np.mean(npmis))
+    return float(np.mean(coerencias)) if coerencias else float("nan")
+
+def coerencia_umass(topicos_palavras, textos_tokenizados, top_n=10, eps=1.0):
+    """u_mass (Mimno et al., 2011) — tolera melhor corpora curtos."""
+    docs = [set(d) for d in textos_tokenizados]
+    df_count = Counter()
+    for d in docs: df_count.update(d)
+    coerencias = []
+    for palavras in topicos_palavras:
+        palavras = palavras[:top_n]
+        scores = []
+        for i, w_i in enumerate(palavras):
+            for w_j in palavras[:i]:
+                n_j = df_count[w_j]
+                if n_j == 0: continue
+                n_ij = sum(1 for d in docs if w_i in d and w_j in d)
+                scores.append(np.log((n_ij + eps) / n_j))
+        if scores: coerencias.append(np.mean(scores))
+    return float(np.mean(coerencias)) if coerencias else float("nan")
+
+# =============================================================
+# 8. LDA — GRID SEARCH DO K + AJUSTE FINAL
+# =============================================================
+# Vetoriza usando STOP_TOPICOS (sem termos da query) — este é o ponto chave.
+cv_lda = CountVectorizer(max_df=0.9, min_df=3,
+                          stop_words=list(STOP_TOPICOS),
+                          ngram_range=(1, 2))
+X_lda = cv_lda.fit_transform(df_raw["texto_topicos"])
+vocab_lda = np.array(cv_lda.get_feature_names_out())
+tokens_corpus = [t.split() for t in df_raw["texto_topicos"]]
+
+K_RANGE = [3, 4, 5, 6, 7, 8, 9, 10, 12]
+grid_rows = []
+print("\n[..] Grid search do LDA (escolhendo k pela coerência NPMI)…")
+for k in K_RANGE:
+    lda_k = LatentDirichletAllocation(n_components=k, random_state=42,
+                                      learning_method="batch", max_iter=25)
+    lda_k.fit(X_lda)
+    palavras_k = []
+    for comp in lda_k.components_:
+        idx = comp.argsort()[::-1]
+        palavras_k.append([w for w in vocab_lda[idx] if " " not in w][:10])
+    npmi_k  = coerencia_npmi (palavras_k, tokens_corpus)
+    umass_k = coerencia_umass(palavras_k, tokens_corpus)
+    grid_rows.append({"k": k, "npmi": round(npmi_k, 4), "umass": round(umass_k, 4)})
+    print(f"   k={k:>2}  NPMI={npmi_k:+.4f}  u_mass={umass_k:+.4f}")
+
+grid_lda_df = pd.DataFrame(grid_rows)
+melhor_k = int(grid_lda_df.loc[grid_lda_df["npmi"].idxmax(), "k"])
+melhor_npmi  = grid_lda_df["npmi"].max()
+print(f"[ok] Melhor k = {melhor_k} (NPMI = {melhor_npmi:+.4f})")
+
+# gráfico do grid
+fig, ax1 = plt.subplots(figsize=(8, 4.5))
+ax1.plot(grid_lda_df["k"], grid_lda_df["npmi"], marker="o", color="#4C78A8", label="NPMI")
+ax1.axvline(melhor_k, color="grey", linestyle="--", alpha=0.5)
+ax1.set_xlabel("nº de tópicos (k)"); ax1.set_ylabel("NPMI", color="#4C78A8")
+ax2 = ax1.twinx()
+ax2.plot(grid_lda_df["k"], grid_lda_df["umass"], marker="s", color="#E45756", label="u_mass")
+ax2.set_ylabel("u_mass", color="#E45756")
+plt.title(f"Grid search LDA — melhor k = {melhor_k}")
+plt.tight_layout(); plt.savefig(os.path.join(OUTPUT_DIR, "11_grid_lda_k.png")); plt.close()
+
+# LDA final com k vencedor
+lda = LatentDirichletAllocation(n_components=melhor_k, random_state=42,
+                                learning_method="batch", max_iter=30)
+lda.fit(X_lda)
+
+def topicos_lda(lda, vocab, top=12):
+    rows = []
+    for k, comp in enumerate(lda.components_):
+        idx = comp.argsort()[::-1][:top]
+        rows.append({"topico": k, "palavras": ", ".join(vocab[idx])})
+    return pd.DataFrame(rows)
+
+lda_df = topicos_lda(lda, vocab_lda)
+doc_topic_lda = lda.transform(X_lda)
+df_raw["lda_topico"] = doc_topic_lda.argmax(axis=1)
+
+topicos_lda_palavras = []
+for comp in lda.components_:
+    idx = comp.argsort()[::-1]
+    topicos_lda_palavras.append([w for w in vocab_lda[idx] if " " not in w][:10])
+lda_npmi_final  = coerencia_npmi (topicos_lda_palavras, tokens_corpus)
+lda_umass_final = coerencia_umass(topicos_lda_palavras, tokens_corpus)
+print(f"[ok] LDA final  — NPMI = {lda_npmi_final:+.4f}   u_mass = {lda_umass_final:+.4f}")
+
+plt.figure(figsize=(8, 4))
+df_raw["lda_topico"].value_counts().sort_index().plot(kind="bar")
+plt.title(f"Distribuição de documentos por tópico (LDA, k={melhor_k})")
+plt.xlabel("tópico"); plt.ylabel("nº documentos")
+plt.tight_layout(); plt.savefig(os.path.join(OUTPUT_DIR, "04_lda_dist.png")); plt.close()
+
+# =============================================================
+# 9. BERTOPIC — agora com vectorizer que filtra QUERY_STOP
+# =============================================================
+bertopic_df = pd.DataFrame()
+bertopic_npmi  = None
+bertopic_umass = None
+try:
+    from bertopic import BERTopic
+    from sentence_transformers import SentenceTransformer
+    print("\n[..] BERTopic — carregando modelo multilíngue…")
+    embed_model = SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2")
+
+    # vectorizer_model é o ponto onde o BERTopic decide as palavras
+    # representativas do tópico — filtrar QUERY_STOP aqui melhora rótulos
+    vectorizer_model = CountVectorizer(stop_words=list(STOP_TOPICOS),
+                                       min_df=2, ngram_range=(1, 2))
+
+    bertopic = BERTopic(language="multilingual",
+                        embedding_model=embed_model,
+                        vectorizer_model=vectorizer_model,
+                        min_topic_size=max(5, len(df_raw)//50),
+                        calculate_probabilities=False, verbose=False)
+    # embeddings rodam sobre o texto original (preserva contexto),
+    # mas as palavras representativas saem do vocabulário filtrado
+    topics, _ = bertopic.fit_transform(df_raw["texto"].tolist())
+    df_raw["bertopic"] = topics
+    bertopic_df = bertopic.get_topic_info()
+
+    topicos_bert_palavras = []
+    for tid in bertopic_df["Topic"]:
+        if tid == -1: continue
+        palavras = [w for w, _ in bertopic.get_topic(tid)][:10]
+        if palavras: topicos_bert_palavras.append(palavras)
+    if len(topicos_bert_palavras) >= 2:
+        bertopic_npmi  = coerencia_npmi (topicos_bert_palavras, tokens_corpus)
+        bertopic_umass = coerencia_umass(topicos_bert_palavras, tokens_corpus)
+        print(f"[ok] BERTopic — NPMI = {bertopic_npmi:+.4f}   u_mass = {bertopic_umass:+.4f}")
+
+    plt.figure(figsize=(8, 5))
+    info = bertopic_df[bertopic_df["Topic"] != -1].head(15)
+    plt.barh(info["Name"], info["Count"])
+    plt.gca().invert_yaxis()
+    plt.title("Top 15 tópicos (BERTopic)"); plt.xlabel("nº documentos")
+    plt.tight_layout(); plt.savefig(os.path.join(OUTPUT_DIR, "05_bertopic.png")); plt.close()
+except Exception as e:
+    print(f"[!] BERTopic indisponível ({e}). Pulando essa etapa.")
+    df_raw["bertopic"] = np.nan
+
+# =============================================================
+# 10. ANÁLISE TEMPORAL
+# =============================================================
+def analise_temporal(df, col_data, sufixo):
+    sub = df.dropna(subset=[col_data]).copy()
+    if len(sub) < 5:
+        print(f"[!] análise temporal {sufixo}: poucos documentos com data.")
+        return pd.DataFrame(), pd.DataFrame()
+    sub["periodo"] = sub[col_data].dt.to_period("M").astype(str)
+    volume = sub.groupby("periodo").size().reset_index(name="n_docs")
+    rows = []
+    for per, grupo in sub.groupby("periodo"):
+        c = Counter()
+        for t in grupo["texto"]: c.update(t.split())
+        for w, f in c.most_common(10):
+            rows.append({"periodo": per, "palavra": w, "freq": f})
+    vocab_periodo = pd.DataFrame(rows)
+    plt.figure(figsize=(10, 4))
+    plt.plot(volume["periodo"], volume["n_docs"], marker="o")
+    plt.xticks(rotation=45, ha="right")
+    plt.title(f"Volume de documentos por período ({sufixo})")
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, f"06_volume_{sufixo}.png")); plt.close()
+    top25 = [p for p, _ in Counter(" ".join(sub["texto"]).split()).most_common(25)]
+    mat = (vocab_periodo[vocab_periodo["palavra"].isin(top25)]
+           .pivot(index="palavra", columns="periodo", values="freq")
+           .fillna(0))
+    if not mat.empty:
+        plt.figure(figsize=(max(8, mat.shape[1]*0.6), 8))
+        sns.heatmap(mat, cmap="YlOrRd", cbar_kws={"label": "freq"})
+        plt.title(f"Mudança de vocabulário por período ({sufixo})")
+        plt.tight_layout()
+        plt.savefig(os.path.join(OUTPUT_DIR, f"07_vocab_tempo_{sufixo}.png")); plt.close()
+    return volume, vocab_periodo
+
+vol_real, vocab_real = analise_temporal(df_raw, "data_real",      "datas_reais")
+vol_ext,  vocab_ext  = analise_temporal(df_raw, "data_estendida", "com_inferidas")
+
+# =============================================================
+# 11. ANTES/DEPOIS DE OUT/2023
+# =============================================================
+sub_tmp = df_raw.dropna(subset=["data_estendida"]).copy()
+temporal_antes_depois = pd.DataFrame()
+if len(sub_tmp) >= 3:
+    sub_tmp["mes"] = sub_tmp["data_estendida"].dt.to_period("M").dt.to_timestamp()
+    hist = sub_tmp.groupby("mes").size().reset_index(name="n").sort_values("mes")
+    cores = ["#2E5BBA" if m < DATA_CORTE else "#C0392B" for m in hist["mes"]]
+    fig, ax = plt.subplots(figsize=(12, 5))
+    ax.bar(hist["mes"], hist["n"], color=cores, width=22, edgecolor="white", linewidth=0.4)
+    ax.axvline(DATA_CORTE, color="black", linestyle="--", alpha=0.6)
+    from matplotlib.patches import Patch
+    leg = [Patch(facecolor="#2E5BBA", label="antes de out/2023"),
+           Patch(facecolor="#C0392B", label="a partir de out/2023"),
+           plt.Line2D([0], [0], color="black", linestyle="--", label="7 out 2023")]
+    ax.legend(handles=leg, loc="upper left")
+    ax.xaxis.set_major_locator(mdates.YearLocator())
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+    ax.xaxis.set_minor_locator(mdates.MonthLocator())
+    ax.set_title("Organização temporal — antes (azul) e depois (vermelho) de out/2023")
+    ax.set_xlabel("mês"); ax.set_ylabel("nº de documentos")
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, "08_temporal_antes_depois.png")); plt.close()
+    temporal_antes_depois = hist.assign(
+        periodo=np.where(hist["mes"] < DATA_CORTE, "antes_out2023", "a_partir_out2023")
+    )[["mes", "periodo", "n"]]
+
+# =============================================================
+# 12. LDA POR TRIMESTRE
+# =============================================================
+sub_q = df_raw.dropna(subset=["data_estendida"]).copy()
+lda_trimestre_df = pd.DataFrame()
+if len(sub_q) >= 3:
+    sub_q["trimestre"] = sub_q["data_estendida"].dt.to_period("Q").astype(str)
+    piv_q = (sub_q.groupby(["trimestre", "lda_topico"]).size()
+             .unstack(fill_value=0).sort_index())
+    fig, ax = plt.subplots(figsize=(12, 6))
+    piv_q.plot(kind="bar", stacked=True, ax=ax, colormap="tab10",
+               edgecolor="white", linewidth=0.4, width=0.85)
+    ax.set_title(f"Enquadramento LDA por trimestre — k = {melhor_k}")
+    ax.set_xlabel("trimestre"); ax.set_ylabel("nº de documentos")
+    ax.legend(title="Tópico LDA", bbox_to_anchor=(1.02, 1), loc="upper left")
+    plt.xticks(rotation=45, ha="right")
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, "09_lda_trimestre_empilhado.png")); plt.close()
+    lda_trimestre_df = piv_q.reset_index()
+    lda_trimestre_df.columns = ["trimestre"] + [f"topico_{c}" for c in piv_q.columns]
+
+# =============================================================
+# 13. SENSIBILIDADE
+# =============================================================
+def top_palavras_set(df, col_data, top=30):
+    sub = df.dropna(subset=[col_data])
+    c = Counter()
+    for t in sub["texto"]: c.update(t.split())
+    return [w for w, _ in c.most_common(top)]
+
+set_real = top_palavras_set(df_raw, "data_real",      30)
+set_ext  = top_palavras_set(df_raw, "data_estendida", 30)
+interseccao = set(set_real) & set(set_ext)
+jaccard = len(interseccao) / max(1, len(set(set_real) | set(set_ext)))
+
+def _r(v): return round(v, 4) if isinstance(v, (int, float)) and not np.isnan(v) else "n/d"
+
+sens_df = pd.DataFrame([
+    {"metrica": "n_docs_total",              "valor": int(len(df_raw))},
+    {"metrica": "n_docs_datas_reais",        "valor": int(df_raw["data_real"].notna().sum())},
+    {"metrica": "n_docs_com_inferidas",      "valor": int(df_raw["data_estendida"].notna().sum())},
+    {"metrica": "n_data_via_explicita",      "valor": int((df_raw["fonte_data"]=="explicita").sum())},
+    {"metrica": "n_data_via_url",            "valor": int((df_raw["fonte_data"]=="url").sum())},
+    {"metrica": "n_data_via_snippet",        "valor": int((df_raw["fonte_data"]=="snippet").sum())},
+    {"metrica": "top30_iguais",              "valor": len(interseccao)},
+    {"metrica": "jaccard_top30",             "valor": round(jaccard, 4)},
+    {"metrica": "lda_melhor_k",              "valor": melhor_k},
+    {"metrica": "lda_coerencia_npmi",        "valor": _r(lda_npmi_final)},
+    {"metrica": "lda_coerencia_umass",       "valor": _r(lda_umass_final)},
+    {"metrica": "bertopic_coerencia_npmi",   "valor": _r(bertopic_npmi)},
+    {"metrica": "bertopic_coerencia_umass",  "valor": _r(bertopic_umass)},
+])
+print("\n[ok] Teste de sensibilidade:")
+print(sens_df.to_string(index=False))
+
+descartes_df = pd.DataFrame([{"motivo": k, "n_descartes": v}
+                              for k, v in log_descartes.most_common()])
+
+# =============================================================
+# 14. EXPORTAÇÃO XLSX
+# =============================================================
+print(f"\n[..] Salvando {OUTPUT_XLSX}")
+cols_export = [c for c in [COL_TITLE, COL_SNIPPET, COL_URL, COL_POS,
+                           "texto", "texto_topicos",
+                           "data_real", "fonte_data",
+                           "data_estendida", "data_origem",
+                           "lda_topico", "bertopic"] if c and c in df_raw.columns]
+
+with pd.ExcelWriter(OUTPUT_XLSX, engine="openpyxl") as xls:
+    df_raw[cols_export].to_excel        (xls, sheet_name="01_dados_limpos",         index=False)
+    freq_palavras.to_excel              (xls, sheet_name="02_freq_palavras",        index=False)
+    freq_termos.to_excel                (xls, sheet_name="03_freq_termos",          index=False)
+    saliencia_df.to_excel               (xls, sheet_name="04_saliencia_discursiva", index=False)
+    cooc_df.head(500).to_excel          (xls, sheet_name="05_coocorrencia",         index=False)
+    lda_df.to_excel                     (xls, sheet_name="06_lda_topicos",          index=False)
+    if not bertopic_df.empty:
+        bertopic_df.to_excel            (xls, sheet_name="07_bertopic",             index=False)
+    if not vol_real.empty:
+        vol_real.to_excel               (xls, sheet_name="08_vol_datas_reais",      index=False)
+        vocab_real.to_excel             (xls, sheet_name="09_vocab_datas_reais",    index=False)
+    if not vol_ext.empty:
+        vol_ext.to_excel                (xls, sheet_name="10_vol_estendido",        index=False)
+        vocab_ext.to_excel              (xls, sheet_name="11_vocab_estendido",      index=False)
+    if not temporal_antes_depois.empty:
+        temporal_antes_depois.to_excel  (xls, sheet_name="12_antes_depois_out2023", index=False)
+    if not lda_trimestre_df.empty:
+        lda_trimestre_df.to_excel       (xls, sheet_name="13_lda_por_trimestre",    index=False)
+    sens_df.to_excel                    (xls, sheet_name="14_sensibilidade",        index=False)
+    if not descartes_df.empty:
+        descartes_df.to_excel           (xls, sheet_name="15_auditoria_datas",      index=False)
+    grid_lda_df.to_excel                (xls, sheet_name="16_grid_lda_k",           index=False)
+
+print(f"[ok] Arquivo Excel gerado: {OUTPUT_XLSX}")
+print(f"[ok] PNGs em:              {OUTPUT_DIR}")
+print("\nFIM.")
